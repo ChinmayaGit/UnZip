@@ -1,0 +1,5 @@
+.build/
+build/
+ThirdParty/unrar/*.o
+ThirdParty/unrar/unrar
+dist/

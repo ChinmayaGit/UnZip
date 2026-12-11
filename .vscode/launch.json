@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:UnZip}",
+            "name": "Debug UnZip",
+            "target": "UnZip",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug UnZip"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:UnZip}",
+            "name": "Release UnZip",
+            "target": "UnZip",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release UnZip"
+        }
+    ]
+}
