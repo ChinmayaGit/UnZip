@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         t.addItem(item("Wizard…", #selector(M.wizard(_:))))
         t.addItem(.separator())
         t.addItem(item("Convert archives…", #selector(M.convertArchive(_:)), "q", [.command, .option]))
+        t.addItem(item("Repair archive…", #selector(M.repairArchive(_:)), "r", [.command, .option]))
         t.addItem(.separator())
         t.addItem(item("Find files…", #selector(M.findFiles(_:)), "f"))
         t.addItem(item("Show information", #selector(M.showInfo(_:)), "i"))
@@ -224,6 +225,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         o.addItem(item("Clear history", #selector(clearHistory(_:)), "", target: self))
         o.addItem(.separator())
         let fl = NSMenu()
+        for (idx, mode) in FileViewMode.allCases.enumerated() {
+            let mi = item(mode.title, #selector(M.selectViewMode(_:)), "\(idx + 1)")
+            mi.representedObject = mode.rawValue
+            fl.addItem(mi)
+        }
+        fl.addItem(.separator())
         fl.addItem(item("Flat folders view", #selector(M.toggleFlatView(_:)), "h", [.command, .shift]))
         fl.addItem(item("Refresh", #selector(M.refresh(_:)), "r", [.command, .shift]))
         let flItem = item("File list", nil); flItem.submenu = fl

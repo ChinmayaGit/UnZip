@@ -121,7 +121,13 @@ final class AddDialog: SheetDialog, NSComboBoxDelegate {
             formatRadios[f] = r
             radios.append(r)
         }
-        let formatGrid = NSGridView(views: [Array(radios[0..<3]), Array(radios[3..<6])])
+        var rows: [[NSView]] = []
+        for i in stride(from: 0, to: radios.count, by: 3) {
+            var row = Array(radios[i..<min(i + 3, radios.count)])
+            while row.count < 3 { row.append(NSView()) }
+            rows.append(row)
+        }
+        let formatGrid = NSGridView(views: rows)
         formatGrid.columnSpacing = 18
         formatGrid.rowSpacing = 4
         let formatBox = groupBox("Archive format", [formatGrid])
@@ -322,7 +328,7 @@ final class ExtractDialog: SheetDialog, NSOutlineViewDataSource, NSOutlineViewDe
                                FolderNode(url: FileManager.default.homeDirectoryForCurrentUser, title: "Home")]
         for v in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey], options: [.skipHiddenVolumes]) ?? [] {
             let name = (try? v.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? v.path
-            r.append(FolderNode(url: v, title: name ?? v.path))
+            r.append(FolderNode(url: v, title: name))
         }
         roots = r
         super.init(title: "Extraction path and options", size: NSSize(width: 720, height: 500))
@@ -529,9 +535,11 @@ final class ProgressSheet: NSWindowController {
     private let percentLabel = label("Processed  0%", size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
     private let bar = NSProgressIndicator()
     private let pauseButton = NSButton()
+    private let cancelButton = NSButton()
     private var start = Date()
     private var timer: Timer?
     private weak var parentWindow: NSWindow?
+    private var onClosed: (() -> Void)?
 
     init(title: String) {
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 170), styleMask: [.titled], backing: .buffered, defer: true)
@@ -545,9 +553,12 @@ final class ProgressSheet: NSWindowController {
         pauseButton.bezelStyle = .rounded
         pauseButton.target = self
         pauseButton.action = #selector(togglePause)
-        let cancel = button("Cancel", self, #selector(cancelOp))
-        cancel.keyEquivalent = "\u{1b}"
-        let s = vstack([titleLabel, fileLabel, hstack([elapsedLabel, spacer(), percentLabel]), bar, hstack([spacer(), pauseButton, cancel])], spacing: 8)
+        cancelButton.title = "Cancel"
+        cancelButton.bezelStyle = .rounded
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelOp)
+        cancelButton.keyEquivalent = "\u{1b}"
+        let s = vstack([titleLabel, fileLabel, hstack([elapsedLabel, spacer(), percentLabel]), bar, hstack([spacer(), pauseButton, cancelButton])], spacing: 8)
         for v in s.arrangedSubviews { v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true }
         let root = NSView()
         s.translatesAutoresizingMaskIntoConstraints = false
@@ -572,13 +583,20 @@ final class ProgressSheet: NSWindowController {
             guard let self, !self.progress.paused else { return }
             self.elapsedLabel.stringValue = "Elapsed time  " + Fmt.elapsed(Date().timeIntervalSince(self.start))
         }
-        parent.beginSheet(window!)
+        parent.beginSheet(window!) { [weak self] _ in
+            self?.onClosed?()
+            self?.onClosed = nil
+        }
     }
 
     func close(_ done: (() -> Void)? = nil) {
         timer?.invalidate()
-        if let p = parentWindow, let w = window { p.endSheet(w) }
-        done?()
+        if let p = parentWindow, let w = window, p.sheets.contains(w) {
+            onClosed = done
+            p.endSheet(w)
+        } else {
+            done?()
+        }
     }
 
     @objc private func togglePause() {
@@ -586,7 +604,13 @@ final class ProgressSheet: NSWindowController {
         pauseButton.title = progress.paused ? "Continue" : "Pause"
         titleLabel.stringValue = progress.paused ? "Paused" : (window?.title ?? "")
     }
-    @objc private func cancelOp() { progress.cancel(); progress.paused = false }
+    @objc private func cancelOp() {
+        progress.cancel()
+        progress.paused = false
+        titleLabel.stringValue = "Cancelling…"
+        cancelButton.isEnabled = false
+        pauseButton.isEnabled = false
+    }
 }
 
 // MARK: - Wizard
@@ -865,6 +889,75 @@ final class SettingsWindow: NSWindowController {
         Settings.defaultFormat = ArchiveFormat.allCases[max(0, format.indexOfSelectedItem)]
         Settings.defaultLevel = CompressionLevel(rawValue: level.selectedTag()) ?? .normal
         if hiddenChanged { NotificationCenter.default.post(name: .refreshAll, object: nil) }
+    }
+}
+
+// MARK: - Repair archive (WinRAR "Repairing")
+
+struct RepairRequest {
+    var destinationFolder: URL
+    var treatAs: RepairTreatAs
+    var keepBroken: Bool
+}
+
+final class RepairDialog: SheetDialog {
+    private let folderField = NSTextField()
+    private var typeRadios: [NSButton] = []
+    private let keepBroken = checkbox("Keep broken files")
+    private(set) var request: RepairRequest?
+
+    init(archive: URL) {
+        super.init(title: "Repairing \(archive.lastPathComponent)", size: NSSize(width: 480, height: 265))
+        folderField.stringValue = archive.deletingLastPathComponent().path
+        let browse = button("Browse…", self, #selector(browse))
+        let folderRow = hstack([folderField, browse], spacing: 8)
+        folderField.widthAnchor.constraint(greaterThanOrEqualToConstant: 340).isActive = true
+
+        let titles = ["Auto-detect", "Treat the corrupt archive as RAR", "Treat the corrupt archive as ZIP"]
+        typeRadios = titles.enumerated().map { i, t in
+            let r = radio(t, self, #selector(typeChanged(_:)))
+            r.state = i == 0 ? .on : .off
+            return r
+        }
+        let typeBox = groupBox("Archive type", typeRadios)
+        let s = vstack([
+            label("Folder to put the repaired archive"),
+            folderRow,
+            typeBox,
+            keepBroken,
+            buttonRow(),
+        ], spacing: 10)
+        folderRow.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        typeBox.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        s.arrangedSubviews.last!.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        setContent(s)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func typeChanged(_ sender: NSButton) {
+        for r in typeRadios { r.state = r === sender ? .on : .off }
+    }
+
+    @objc private func browse() {
+        let p = NSOpenPanel()
+        p.canChooseFiles = false
+        p.canChooseDirectories = true
+        p.canCreateDirectories = true
+        p.directoryURL = URL(fileURLWithPath: (folderField.stringValue as NSString).expandingTildeInPath)
+        p.beginSheetModal(for: window!) { [self] r in
+            if r == .OK, let u = p.url { folderField.stringValue = u.path }
+        }
+    }
+
+    override func validate() -> Bool {
+        let raw = folderField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { NSSound.beep(); return false }
+        let dest = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        let idx = typeRadios.firstIndex { $0.state == .on } ?? 0
+        request = RepairRequest(destinationFolder: dest,
+                                treatAs: RepairTreatAs(rawValue: idx) ?? .auto,
+                                keepBroken: keepBroken.state == .on)
+        return true
     }
 }
 

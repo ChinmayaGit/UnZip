@@ -73,7 +73,13 @@ enum UnrarBackend {
         var stopped = false
         while p.isRunning {
             if let progress {
-                if progress.cancelled { p.terminate(); break }
+                if progress.cancelled {
+                    if stopped { kill(p.processIdentifier, SIGCONT); stopped = false }
+                    p.terminate()
+                    for _ in 0..<6 where p.isRunning { Thread.sleep(forTimeInterval: 0.05) }
+                    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    break
+                }
                 if progress.paused && !stopped { kill(p.processIdentifier, SIGSTOP); stopped = true }
                 if !progress.paused && stopped { kill(p.processIdentifier, SIGCONT); stopped = false }
             }
@@ -82,9 +88,9 @@ enum UnrarBackend {
         if stopped { kill(p.processIdentifier, SIGCONT) }
         p.waitUntilExit()
         out.fileHandleForReading.readabilityHandler = nil
+        if progress?.cancelled == true { throw ArchiveError.cancelled }
         let rest = out.fileHandleForReading.readDataToEndOfFile()
         lock.lock(); collected.append(rest); lock.unlock()
-        if progress?.cancelled == true { throw ArchiveError.cancelled }
         return RunResult(status: p.terminationStatus, output: String(decoding: collected, as: UTF8.self))
     }
 
@@ -108,8 +114,8 @@ enum UnrarBackend {
 
     // MARK: List
 
-    static func list(_ url: URL, password: String?) throws -> ArchiveListing {
-        let r = try run(["lt", "-idcdp", "-scul", passwordSwitch(password), "--", url.path], progress: nil)
+    static func list(_ url: URL, password: String?, progress: OperationProgress? = nil) throws -> ArchiveListing {
+        let r = try run(["lt", "-idcdp", "-scul", passwordSwitch(password), "--", url.path], progress: progress)
         if let e = error(for: r, password: password) { throw e }
 
         var entries: [ArchiveEntry] = []
@@ -127,6 +133,7 @@ enum UnrarBackend {
             let mtime = fields["mtime"].flatMap { dateFmt.date(from: String($0.prefix(19))) }
             let e = ArchiveEntry(path: path, isDirectory: isDir, size: Int64(fields["Size"] ?? "") ?? 0, modified: mtime,
                                  encrypted: (fields["Flags"] ?? "").contains("encrypted"))
+            e.rawPath = name
             if !isDir {
                 e.packed = Int64(fields["Packed size"] ?? "")
                 e.crc = fields["CRC32"].flatMap { UInt32($0, radix: 16) }
@@ -206,7 +213,7 @@ enum UnrarBackend {
         var options = options
         try fm.createDirectory(at: options.destination, withIntermediateDirectories: true)
         options.destination = realURL(options.destination)
-        let listing = try listing ?? list(url, password: options.password)
+        let listing = try listing ?? list(url, password: options.password, progress: progress)
 
         let strip = options.stripPrefix.isEmpty ? "" : options.stripPrefix + "/"
         let selected = listing.entries.filter { e in
@@ -264,7 +271,7 @@ enum UnrarBackend {
         let allFiles = listing.entries.filter { !$0.isDirectory && !$0.implicit }.count
         if plan.count != allFiles {
             let lf = staging.appendingPathComponent(".unzip-list.txt")
-            try plan.map { $0.0.path }.joined(separator: "\n").write(to: lf, atomically: true, encoding: .utf8)
+            try plan.map { $0.0.rawPath ?? $0.0.path }.joined(separator: "\n").write(to: lf, atomically: true, encoding: .utf8)
             args.append("@" + lf.path)
         }
         args.append(staging.path + "/")
@@ -276,6 +283,7 @@ enum UnrarBackend {
         }
 
         for (e, t) in plan {
+            try progress.check()
             let staged = staging.appendingPathComponent(e.path)
             guard fm.fileExists(atPath: staged.path) else { continue }
             do {

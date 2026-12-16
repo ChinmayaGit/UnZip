@@ -69,7 +69,8 @@ final class FileTableView: NSTableView {
 // MARK: - Main window
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate,
-    NSTableViewDataSource, NSTableViewDelegate, NSComboBoxDelegate, NSMenuItemValidation,
+    NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate,
+    NSComboBoxDelegate, NSMenuItemValidation,
     NSOutlineViewDataSource, NSOutlineViewDelegate, NSFilePromiseProviderDelegate,
     QLPreviewPanelDataSource, QLPreviewPanelDelegate {
 
@@ -78,9 +79,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private var flatView = false
     private var defaultPassword: String?
     private var previewURLs: [URL] = []
+    private var viewMode: FileViewMode = Settings.viewMode
 
+    private let contentContainer = NSView()
     private let table = FileTableView()
     private let tableScroll = NSScrollView()
+    private let grid = FileCollectionView()
+    private let gridScroll = NSScrollView()
+    private let gallery = GalleryPaneView()
+    private weak var viewModeToolbarItem: NSMenuToolbarItem?
     private let pathBox = NSComboBox()
     private let pathIcon = NSImageView()
     private let pathInfo = label("", size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
@@ -177,6 +184,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         tableScroll.hasVerticalScroller = true
         tableScroll.hasHorizontalScroller = true
 
+        // Grid / Icon view
+        let gridLayout = NSCollectionViewFlowLayout()
+        gridLayout.minimumInteritemSpacing = 8
+        gridLayout.minimumLineSpacing = 8
+        gridLayout.sectionInset = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        grid.collectionViewLayout = gridLayout
+        grid.owner = self
+        grid.dataSource = self
+        grid.delegate = self
+        grid.isSelectable = true
+        grid.allowsMultipleSelection = true
+        grid.register(FileGridItem.self, forItemWithIdentifier: FileGridItem.identifier)
+        gridScroll.documentView = grid
+        gridScroll.hasVerticalScroller = true
+
+        // Gallery view
+        gallery.strip.owner = self
+        gallery.strip.dataSource = self
+        gallery.strip.delegate = self
+
+        for v in [tableScroll, gridScroll, gallery] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            contentContainer.addSubview(v)
+            NSLayoutConstraint.activate([
+                v.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+                v.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+                v.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            ])
+        }
+
         // Folder tree (Options ▸ Folder tree)
         let tc = NSTableColumn(identifier: .init("tree"))
         tree.addTableColumn(tc)
@@ -192,7 +230,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         split.isVertical = true
         split.dividerStyle = .thin
         split.addArrangedSubview(treeScroll)
-        split.addArrangedSubview(tableScroll)
+        split.addArrangedSubview(contentContainer)
         treeScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
         treeScroll.isHidden = !UserDefaults.standard.bool(forKey: "showTree")
         split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
@@ -217,7 +255,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         split.setContentHuggingPriority(.init(1), for: .vertical)
         w.contentView = root
         w.center()
-        w.makeFirstResponder(table)
+        applyViewMode(viewMode, preserveSelection: false)
         historyChanged()
     }
 
@@ -234,16 +272,38 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         Tool(id: "wizard", label: "Wizard", symbol: "wand.and.stars", colors: [.systemPurple, .systemYellow], action: #selector(wizard(_:)), tip: "Wizard"),
         Tool(id: "info", label: "Info", symbol: "info.circle.fill", colors: [.white, .systemBlue], action: #selector(showInfo(_:)), tip: "Show information"),
         Tool(id: "convert", label: "Convert", symbol: "arrow.triangle.2.circlepath.circle.fill", colors: [.white, .systemOrange], action: #selector(convertArchive(_:)), tip: "Convert archives"),
+        Tool(id: "repair", label: "Repair", symbol: "wrench.and.screwdriver.fill", colors: [.white, .systemTeal], action: #selector(repairArchive(_:)), tip: "Repair archive"),
         Tool(id: "report", label: "Report", symbol: "doc.text.fill", colors: [.systemGray], action: #selector(generateReport(_:)), tip: "Generate report"),
     ]
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        ["add", "extract", "test", "view", "delete", "find", "wizard", "info", "convert"].map { .init($0) }
+        ["add", "extract", "test", "view", "delete", "find", "wizard", "info", "convert", "repair", "flexibleSpace", "viewmode"].map {
+            $0 == "flexibleSpace" ? .flexibleSpace : .init($0)
+        }
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        tools.map { .init($0.id) } + [.space, .flexibleSpace]
+        tools.map { .init($0.id) } + [.init("viewmode"), .space, .flexibleSpace]
     }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id.rawValue == "viewmode" {
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = "View"
+            item.paletteLabel = "View"
+            item.toolTip = "Change file view mode"
+            item.showsIndicator = true
+            item.image = NSImage(systemSymbolName: viewMode.symbolName, accessibilityDescription: "View")
+            let m = NSMenu()
+            for mode in FileViewMode.allCases {
+                let mi = NSMenuItem(title: mode.title, action: #selector(selectViewMode(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = mode.rawValue
+                mi.image = NSImage(systemSymbolName: mode.symbolName, accessibilityDescription: mode.title)
+                m.addItem(mi)
+            }
+            item.menu = m
+            viewModeToolbarItem = item
+            return item
+        }
         guard let t = tools.first(where: { $0.id == id.rawValue }) else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
         item.label = t.label
@@ -273,17 +333,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let previouslySelected = Set(selectedRows().map { $0.name })
         rows = buildRows()
         sortRows()
-        table.reloadData()
+        reloadActiveView()
         updateColumns()
         updateAddressBar()
         updateStatus()
         if let select, let i = rows.firstIndex(where: { $0.name == select }) {
-            table.selectRowIndexes([i], byExtendingSelection: false)
-            table.scrollRowToVisible(i)
+            setSelectedIndices([i])
+            scrollToItem(i)
         } else if keepSelection {
-            table.selectRowIndexes(IndexSet(rows.indices.filter { previouslySelected.contains(rows[$0].name) }), byExtendingSelection: false)
+            setSelectedIndices(IndexSet(rows.indices.filter { previouslySelected.contains(rows[$0].name) }))
         } else if !rows.isEmpty {
-            table.scrollRowToVisible(0)
+            if viewMode == .gallery { setSelectedIndices([0]) }
+            scrollToItem(0)
+        }
+        if viewMode == .gallery {
+            let idx = currentSelectedIndices().first ?? (rows.isEmpty ? nil : 0)
+            gallery.updatePreview(for: idx.flatMap { $0 < rows.count ? rows[$0] : nil })
         }
     }
 
@@ -355,8 +420,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private func updateColumns() {
         let inArchive = currentSession != nil
-        table.tableColumn(withIdentifier: .init("packed"))?.isHidden = !inArchive
-        table.tableColumn(withIdentifier: .init("crc"))?.isHidden = !inArchive
+        let detailed = viewMode == .detailed
+        table.tableColumn(withIdentifier: .init("packed"))?.isHidden = !(detailed && inArchive)
+        table.tableColumn(withIdentifier: .init("crc"))?.isHidden = !(detailed && inArchive)
+        table.tableColumn(withIdentifier: .init("type"))?.isHidden = !detailed
+        table.tableColumn(withIdentifier: .init("modified"))?.isHidden = !detailed
     }
 
     private func updateAddressBar() {
@@ -431,8 +499,48 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         pathBox.addItems(withObjectValues: Settings.history)
     }
 
+    private var activeCollectionView: FileCollectionView? {
+        if viewMode.isCollectionView { return grid }
+        if viewMode == .gallery { return gallery.strip }
+        return nil
+    }
+
+    private func reloadActiveView() {
+        if let cv = activeCollectionView { cv.reloadData() }
+        else { table.reloadData() }
+    }
+
+    private func currentSelectedIndices() -> IndexSet {
+        if let cv = activeCollectionView { return IndexSet(cv.selectionIndexPaths.map { $0.item }) }
+        return table.selectedRowIndexes
+    }
+
+    private func setSelectedIndices(_ indices: IndexSet, byExtending: Bool = false) {
+        let valid = IndexSet(indices.filter { $0 >= 0 && $0 < rows.count })
+        if let cv = activeCollectionView {
+            let paths = Set(valid.map { IndexPath(item: $0, section: 0) })
+            cv.selectionIndexPaths = byExtending ? cv.selectionIndexPaths.union(paths) : paths
+            if viewMode == .gallery {
+                let first = valid.first ?? (rows.isEmpty ? nil : 0)
+                gallery.updatePreview(for: first.flatMap { $0 < rows.count ? rows[$0] : nil })
+            }
+        } else {
+            table.selectRowIndexes(valid, byExtendingSelection: byExtending)
+        }
+        updateStatus()
+    }
+
+    private func scrollToItem(_ index: Int) {
+        guard index >= 0 && index < rows.count else { return }
+        if let cv = activeCollectionView {
+            cv.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestHorizontalEdge)
+        } else {
+            table.scrollRowToVisible(index)
+        }
+    }
+
     func selectedRows() -> [Row] {
-        table.selectedRowIndexes.compactMap { $0 < rows.count ? rows[$0] : nil }.filter { $0.kind != .parent }
+        currentSelectedIndices().compactMap { $0 < rows.count ? rows[$0] : nil }.filter { $0.kind != .parent }
     }
 
     @objc func goUp(_ sender: Any?) {
@@ -463,7 +571,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func openSelection(row: Int? = nil) {
-        guard let i = row ?? table.selectedRowIndexes.first, i < rows.count else { return }
+        guard let i = row ?? currentSelectedIndices().first, i < rows.count else { return }
         let r = rows[i]
         switch (r.kind, location) {
         case (.parent, _): goUp(nil)
@@ -609,13 +717,96 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
         let sel = Set(selectedRows().map { $0.name })
         sortRows()
-        tableView.reloadData()
-        tableView.selectRowIndexes(IndexSet(rows.indices.filter { sel.contains(rows[$0].name) }), byExtendingSelection: false)
+        reloadActiveView()
+        setSelectedIndices(IndexSet(rows.indices.filter { sel.contains(rows[$0].name) }))
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         updateStatus()
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { viewFile(nil) }
+    }
+
+    // MARK: Collection view (Grid / Icons / Gallery strip)
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+        rows.count
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let item = collectionView.makeItem(withIdentifier: FileGridItem.identifier, for: indexPath)
+        if let gridItem = item as? FileGridItem, indexPath.item < rows.count {
+            let isStrip = collectionView === gallery.strip
+            let iconSize: CGFloat
+            if isStrip { iconSize = 48 }
+            else {
+                switch viewMode {
+                case .smallIcons: iconSize = 32
+                case .largeIcons: iconSize = 80
+                default: iconSize = 48
+                }
+            }
+            gridItem.configure(row: rows[indexPath.item], iconSize: iconSize, singleLine: isStrip)
+        }
+        return item
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        collectionSelectionChanged(collectionView)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        collectionSelectionChanged(collectionView)
+    }
+
+    private func collectionSelectionChanged(_ collectionView: NSCollectionView) {
+        updateStatus()
+        if viewMode == .gallery, collectionView === gallery.strip {
+            let idx = collectionView.selectionIndexPaths.map { $0.item }.sorted().first
+            gallery.updatePreview(for: idx.flatMap { $0 < rows.count ? rows[$0] : nil })
+        }
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { viewFile(nil) }
+    }
+
+    @objc func selectViewMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = FileViewMode(rawValue: raw) else { return }
+        applyViewMode(mode)
+    }
+
+    func applyViewMode(_ mode: FileViewMode, preserveSelection: Bool = true) {
+        let selNames = preserveSelection ? Set(selectedRows().map { $0.name }) : []
+        viewMode = mode
+        Settings.viewMode = mode
+
+        tableScroll.isHidden = (mode != .detailed && mode != .list)
+        gridScroll.isHidden = !mode.isCollectionView
+        gallery.isHidden = (mode != .gallery)
+
+        if mode.isCollectionView, let layout = grid.collectionViewLayout as? NSCollectionViewFlowLayout {
+            switch mode {
+            case .smallIcons: layout.itemSize = NSSize(width: 112, height: 76)
+            case .grid: layout.itemSize = NSSize(width: 136, height: 102)
+            case .largeIcons: layout.itemSize = NSSize(width: 172, height: 138)
+            default: break
+            }
+            layout.invalidateLayout()
+        }
+
+        updateColumns()
+        reloadActiveView()
+
+        if preserveSelection && !selNames.isEmpty {
+            setSelectedIndices(IndexSet(rows.indices.filter { selNames.contains(rows[$0].name) }))
+        } else if mode == .gallery && !rows.isEmpty {
+            setSelectedIndices([0])
+        }
+        if mode == .gallery {
+            let idx = currentSelectedIndices().first ?? (rows.isEmpty ? nil : 0)
+            gallery.updatePreview(for: idx.flatMap { $0 < rows.count ? rows[$0] : nil })
+        }
+
+        viewModeToolbarItem?.image = NSImage(systemSymbolName: mode.symbolName, accessibilityDescription: mode.title)
+        let responder: NSView = mode == .gallery ? gallery.strip : (mode.isCollectionView ? grid : table)
+        window?.makeFirstResponder(responder)
     }
 
     // MARK: Drag out
@@ -654,13 +845,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             }
             s.password = pw
             DispatchQueue.main.async {
-                sheet.close()
-                Log.shared.add("Extracted \(summary.files) file(s) to \(url.deletingLastPathComponent().path)")
-                if !summary.errors.isEmpty {
-                    summary.errors.forEach { Log.shared.add($0) }
-                    self.alert("\(summary.errors.count) error(s) while extracting:\n" + summary.errors.prefix(8).joined(separator: "\n"))
-                } else if summary.files == 0 && total > 0 {
-                    self.alert("Nothing was extracted from \(s.url.lastPathComponent).")
+                sheet.close {
+                    Log.shared.add("Extracted \(summary.files) file(s) to \(url.deletingLastPathComponent().path)")
+                    if !summary.errors.isEmpty {
+                        summary.errors.forEach { Log.shared.add($0) }
+                        let header = summary.files > 0
+                            ? "\(summary.files) file(s) extracted successfully, \(summary.errors.count) error(s):"
+                            : "\(summary.errors.count) error(s) while extracting:"
+                        self.alert(header + "\n" + summary.errors.prefix(8).joined(separator: "\n"))
+                    } else if summary.files == 0 && total > 0 {
+                        self.alert("Nothing was extracted from \(s.url.lastPathComponent).")
+                    }
                 }
             }
             completionHandler(nil)
@@ -705,8 +900,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             let result = Result { try work(sheet.progress) }
             DispatchQueue.main.async {
                 showTimer.cancel()
-                if shown { sheet.close() }
-                done(result)
+                if shown { sheet.close { done(result) } }
+                else { done(result) }
             }
         }
     }
@@ -900,7 +1095,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             for a in archives {
                 try prog.check()
                 let dest = archives.count > 1 ? req.destination.appendingPathComponent(ArchiveFormat.stripArchiveExtension(a.lastPathComponent)) : req.destination
-                let listing = session?.url == a ? session!.listing : try ArchiveEngine.list(a, password: defaultPassword)
+                let listing = session?.url == a ? session!.listing : try ArchiveEngine.list(a, password: defaultPassword, progress: prog)
                 let bytes = listing.files.filter { selection == nil || pathMatches($0.path, selection: selection!) }.reduce(0) { $0 + $1.size }
                 let (sum, pw) = try withPassword(session?.password ?? defaultPassword, archive: a.lastPathComponent) { pw in
                     try ArchiveEngine.extract(a, options: ExtractOptions(destination: dest, selection: selection, stripPrefix: strip, update: req.update,
@@ -919,7 +1114,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                 Log.shared.add("Extracted \(sum.files) file(s) to \(req.destination.path)")
                 if !sum.errors.isEmpty {
                     sum.errors.forEach { Log.shared.add($0) }
-                    self.alert("\(sum.errors.count) error(s) while extracting:\n" + sum.errors.prefix(8).joined(separator: "\n"))
+                    let header = sum.files > 0
+                        ? "\(sum.files) file(s) extracted successfully, \(sum.errors.count) error(s):"
+                        : "\(sum.errors.count) error(s) while extracting:"
+                    self.alert(header + "\n" + sum.errors.prefix(8).joined(separator: "\n"))
                 }
                 if req.reveal { NSWorkspace.shared.activateFileViewerSelecting(sum.written.isEmpty ? [req.destination] : Array(sum.written.prefix(50))) }
                 if session == nil { self.reload(keepSelection: true) }
@@ -943,7 +1141,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             var files = 0
             var errors: [String] = []
             for a in archives {
-                let total = (session?.url == a ? session!.listing : try ArchiveEngine.list(a)).totalSize
+                let total = (session?.url == a ? session!.listing : try ArchiveEngine.list(a, progress: prog)).totalSize
                 let (r, pw) = try withPassword(session?.password ?? defaultPassword, archive: a.lastPathComponent) { pw in
                     try ArchiveEngine.test(a, password: pw, totalBytes: total, progress: prog)
                 }
@@ -1173,8 +1371,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                     }
                 }
                 return hits
-            }) { r in
-                guard case .success(let hits) = r else { return }
+            }) { [weak self] r in
+                guard let self, case .success(let hits) = r else { return }
                 let w = FindResultsWindow(title: "Search results: \(mask)", hits: hits)
                 w.onOpen = { [weak self] hit in
                     guard let self else { return }
@@ -1225,6 +1423,52 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                     if session == nil { self.reload(select: dest.lastPathComponent) }
                     else { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
                 case .failure(let e): showError(e, in: self.window)
+                }
+            }
+        }
+    }
+
+    @objc func repairArchive(_ sender: Any?) {
+        let source: URL
+        if let s = currentSession { source = s.url }
+        else {
+            guard let u = selectedRows().compactMap({ $0.url }).first(where: { !$0.hasDirectoryPath && looksLikeArchive($0) }) else {
+                alert("No archives found in selected files and folders"); return
+            }
+            source = u
+        }
+        let session = currentSession
+        let dlg = RepairDialog(archive: source)
+        dlg.present(on: window!) { [weak self] ok in
+            guard ok, let req = dlg.request, let self else { return }
+            self.run("Repairing \(source.lastPathComponent)", work: { [self] prog -> RepairResult in
+                let (res, pw) = try self.withPassword(session?.password ?? self.defaultPassword, archive: source.lastPathComponent) { pw in
+                    try ArchiveEngine.repair(source: source, destinationFolder: req.destinationFolder, treatAs: req.treatAs,
+                                             password: pw, keepBroken: req.keepBroken, progress: prog)
+                }
+                if let s = session, s.url == source { s.password = pw }
+                return res
+            }) { [weak self] r in
+                guard let self else { return }
+                switch r {
+                case .success(let res):
+                    Log.shared.add("Repaired \(source.lastPathComponent) -> \(res.outputURL.path) (\(res.recoveredFiles) file(s))")
+                    res.errors.forEach { Log.shared.add($0) }
+                    if session == nil, self.currentFolderURL?.path == req.destinationFolder.path {
+                        self.reload(select: res.outputURL.lastPathComponent)
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([res.outputURL])
+                    }
+                    var msg = "Repaired archive saved to:\n\(res.outputURL.lastPathComponent)\n\nRecovered \(res.recoveredFiles) file(s)."
+                    if !res.usedNativeRAR && (req.treatAs == .rar || (req.treatAs == .auto && UnrarBackend.handles(source))) {
+                        msg += "\n(Salvaged readable files into a new ZIP archive; RAR recovery-record repair requires RARLAB's rar CLI.)"
+                    }
+                    if !res.errors.isEmpty {
+                        msg += "\n\n\(res.errors.count) error(s) in damaged entries:\n" + res.errors.prefix(6).joined(separator: "\n")
+                    }
+                    self.alert(msg)
+                case .failure(let e):
+                    showError(e, in: self.window)
                 }
             }
         }
@@ -1333,23 +1577,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     @objc override func selectAll(_ sender: Any?) {
-        table.selectRowIndexes(IndexSet(rows.indices.filter { rows[$0].kind != .parent }), byExtendingSelection: false)
+        setSelectedIndices(IndexSet(rows.indices.filter { rows[$0].kind != .parent }))
     }
 
     @objc func selectGroup(_ sender: Any?) {
         guard let mask = prompt("Select group", "Enter a file mask to select", value: "*.*", window: window) else { return }
         let idx = IndexSet(rows.indices.filter { rows[$0].kind != .parent && matchesMask(rows[$0].name, mask) })
-        table.selectRowIndexes(idx, byExtendingSelection: true)
+        setSelectedIndices(idx, byExtending: true)
     }
 
     @objc func deselectGroup(_ sender: Any?) {
         guard let mask = prompt("Deselect group", "Enter a file mask to deselect", value: "*.*", window: window) else { return }
-        for i in table.selectedRowIndexes where matchesMask(rows[i].name, mask) { table.deselectRow(i) }
+        let remaining = IndexSet(currentSelectedIndices().filter { $0 < rows.count && !matchesMask(rows[$0].name, mask) })
+        setSelectedIndices(remaining)
     }
 
     @objc func invertSelection(_ sender: Any?) {
-        let cur = table.selectedRowIndexes
-        table.selectRowIndexes(IndexSet(rows.indices.filter { rows[$0].kind != .parent && !cur.contains($0) }), byExtendingSelection: false)
+        let cur = currentSelectedIndices()
+        setSelectedIndices(IndexSet(rows.indices.filter { rows[$0].kind != .parent && !cur.contains($0) }))
     }
 
     // MARK: Favorites
@@ -1397,11 +1642,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let inArchive = currentSession != nil
         let hasSel = !selectedRows().isEmpty
         switch item.action {
+        case #selector(selectViewMode(_:)):
+            if let raw = item.representedObject as? String, let mode = FileViewMode(rawValue: raw) {
+                item.state = viewMode == mode ? .on : .off
+            }
+            return true
         case #selector(toggleFlatView(_:)): item.state = flatView ? .on : .off; return inArchive
         case #selector(toggleFolderTree(_:)): item.state = treeScroll.isHidden ? .off : .on; return true
         case #selector(saveArchiveCopy(_:)): return inArchive
         case #selector(deleteFiles(_:)), #selector(renameFile(_:)), #selector(copy(_:)), #selector(copyFullNames(_:)), #selector(viewFile(_:)): return hasSel
-        case #selector(extractTo(_:)), #selector(extractWithoutConfirmation(_:)), #selector(testArchive(_:)), #selector(convertArchive(_:)): return inArchive || hasSel
+        case #selector(extractTo(_:)), #selector(extractWithoutConfirmation(_:)), #selector(testArchive(_:)), #selector(convertArchive(_:)), #selector(repairArchive(_:)): return inArchive || hasSel
         case #selector(paste(_:)): return NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         default: return true
         }
@@ -1414,7 +1664,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                ("-", #selector(goUp(_:))), ("Add files to archive…", #selector(addFiles(_:))), ("Delete files", #selector(deleteFiles(_:))), ("Rename", #selector(renameFile(_:))),
                ("-", #selector(goUp(_:))), ("Copy files to clipboard", #selector(copy(_:))), ("Show information", #selector(showInfo(_:)))]
             : [("Add files to archive…", #selector(addFiles(_:))), ("Extract to the specified folder…", #selector(extractTo(_:))), ("Extract here", #selector(extractWithoutConfirmation(_:))),
-               ("Test archived files", #selector(testArchive(_:))), ("-", #selector(goUp(_:))), ("View file", #selector(viewFile(_:))), ("Rename", #selector(renameFile(_:))),
+               ("Test archived files", #selector(testArchive(_:))), ("Repair archive…", #selector(repairArchive(_:))), ("-", #selector(goUp(_:))), ("View file", #selector(viewFile(_:))), ("Rename", #selector(renameFile(_:))),
                ("Move to Trash", #selector(deleteFiles(_:))), ("-", #selector(goUp(_:))), ("Copy", #selector(copy(_:))), ("Show information", #selector(showInfo(_:)))]
         for (t, s) in items {
             if t == "-" { m.addItem(.separator()); continue }
@@ -1422,6 +1672,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             i.target = self
             m.addItem(i)
         }
+        m.addItem(.separator())
+        let viewMenu = NSMenu()
+        for mode in FileViewMode.allCases {
+            let vi = NSMenuItem(title: mode.title, action: #selector(selectViewMode(_:)), keyEquivalent: "")
+            vi.target = self
+            vi.representedObject = mode.rawValue
+            vi.state = viewMode == mode ? .on : .off
+            viewMenu.addItem(vi)
+        }
+        let viewItem = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
+        viewItem.submenu = viewMenu
+        m.addItem(viewItem)
         return m
     }
 

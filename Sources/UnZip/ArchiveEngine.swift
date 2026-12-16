@@ -15,7 +15,7 @@ enum ArchiveError: LocalizedError {
         case .needsPassword: return "This archive is encrypted. Enter the password."
         case .wrongPassword: return "Checksum error in the encrypted file. Corrupt file or wrong password."
         case .cancelled: return "The operation was cancelled."
-        case .readOnlyFormat(let f): return "UnZip can add files only to ZIP, 7Z and TAR archives. \(f) archives are read-only; use Tools ▸ Convert archives first."
+        case .readOnlyFormat(let f): return "UnZip can add files only to ZIP, 7Z, ISO and TAR archives. \(f) archives are read-only; use Tools ▸ Convert archives first."
         case .message(let m): return m
         }
     }
@@ -32,12 +32,13 @@ enum ArchiveError: LocalizedError {
 // MARK: - Formats
 
 enum ArchiveFormat: String, CaseIterable {
-    case zip, sevenZip, tar, tarGz, tarBz2, tarXz
+    case zip, sevenZip, iso, tar, tarGz, tarBz2, tarXz
 
     var displayName: String {
         switch self {
         case .zip: return "ZIP"
         case .sevenZip: return "7Z"
+        case .iso: return "ISO"
         case .tar: return "TAR"
         case .tarGz: return "TAR.GZ"
         case .tarBz2: return "TAR.BZ2"
@@ -49,6 +50,7 @@ enum ArchiveFormat: String, CaseIterable {
         switch self {
         case .zip: return "zip"
         case .sevenZip: return "7z"
+        case .iso: return "iso"
         case .tar: return "tar"
         case .tarGz: return "tar.gz"
         case .tarBz2: return "tar.bz2"
@@ -57,12 +59,13 @@ enum ArchiveFormat: String, CaseIterable {
     }
 
     var supportsPassword: Bool { self == .zip }
-    var supportsLevels: Bool { self != .tar }
+    var supportsLevels: Bool { self != .tar && self != .iso }
 
     static func detect(_ url: URL) -> ArchiveFormat? {
         let n = url.lastPathComponent.lowercased()
         if n.hasSuffix(".zip") { return .zip }
         if n.hasSuffix(".7z") { return .sevenZip }
+        if n.hasSuffix(".iso") { return .iso }
         if n.hasSuffix(".tar.gz") || n.hasSuffix(".tgz") { return .tarGz }
         if n.hasSuffix(".tar.bz2") || n.hasSuffix(".tbz2") || n.hasSuffix(".tbz") { return .tarBz2 }
         if n.hasSuffix(".tar.xz") || n.hasSuffix(".txz") { return .tarXz }
@@ -77,7 +80,10 @@ enum ArchiveFormat: String, CaseIterable {
 
     static func stripArchiveExtension(_ name: String) -> String {
         let lower = name.lowercased()
-        for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".tbz", ".txz", ".zip", ".7z", ".tar", ".rar", ".gz", ".bz2", ".xz", ".cab", ".iso", ".lzh", ".lha", ".arj", ".cpio", ".xar", ".pkg", ".jar", ".apk", ".z"] where lower.hasSuffix(ext) {
+        for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst", ".tlz", ".taz",
+                    ".zip", ".zipx", ".7z", ".tar", ".rar", ".r00", ".r01", ".rev", ".gz", ".bz2", ".xz", ".lzma", ".zst", ".lz4",
+                    ".cab", ".iso", ".udf", ".img", ".lzh", ".lha", ".arj", ".cpio", ".xar", ".pkg", ".jar", ".war", ".ear",
+                    ".apk", ".ipa", ".epub", ".cbz", ".cbr", ".rpm", ".deb", ".uue", ".uu", ".xxe", ".001", ".z"] where lower.hasSuffix(ext) {
             return String(name.dropLast(ext.count))
         }
         return name
@@ -100,8 +106,9 @@ enum CompressionLevel: Int, CaseIterable {
 
 /// Extensions UnZip tries to open as archives when double-clicked in a folder.
 let readableArchiveExtensions: Set<String> = [
-    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "lzma", "z", "cab", "iso",
-    "lzh", "lha", "arj", "cpio", "xar", "pkg", "jar", "war", "apk", "ipa", "epub", "cbz", "cbr", "zst", "lz4", "rpm", "deb", "001",
+    "zip", "zipx", "rar", "r00", "r01", "rev", "7z", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "tzst", "tlz", "taz",
+    "lzma", "z", "cab", "iso", "udf", "img", "lzh", "lha", "arj", "cpio", "xar", "pkg", "jar", "war", "ear", "apk", "ipa", "epub",
+    "cbz", "cbr", "zst", "lz4", "rpm", "deb", "uue", "uu", "xxe", "001",
 ]
 
 func looksLikeArchive(_ url: URL) -> Bool {
@@ -112,6 +119,7 @@ func looksLikeArchive(_ url: URL) -> Bool {
 
 final class ArchiveEntry {
     let path: String          // normalized, no leading "./" or "/", no trailing "/"
+    var rawPath: String?      // original path as reported by backend (used for UnRAR listfiles)
     let isDirectory: Bool
     let isSymlink: Bool
     var size: Int64
@@ -221,15 +229,19 @@ final class ArchiveReader {
     let rawSingleFile: Bool
     let url: URL
 
-    init(url: URL, password: String?) throws {
+    init(url: URL, password: String?, forceStreamableZip: Bool = false) throws {
         self.url = url
         guard let a = archive_read_new() else { throw ArchiveError.message("Not enough memory") }
         self.a = a
         archive_read_support_filter_all(a)
-        archive_read_support_format_all(a)
+        if forceStreamableZip {
+            archive_read_support_format_zip_streamable(a)
+        } else {
+            archive_read_support_format_all(a)
+        }
         // Plain .gz/.bz2/.xz files (not tarballs) hold one compressed stream.
         let n = url.lastPathComponent.lowercased()
-        let compressedOnly = [".gz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".lz4"].contains { n.hasSuffix($0) }
+        let compressedOnly = !forceStreamableZip && [".gz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".lz4"].contains { n.hasSuffix($0) }
             && ArchiveFormat.detect(url) == nil
         rawSingleFile = compressedOnly
         if compressedOnly { archive_read_support_format_raw(a) }
@@ -245,11 +257,17 @@ final class ArchiveReader {
     deinit { archive_read_free(a) }
 
     /// Next header, with its normalized path. Returns nil at EOF.
-    func next() throws -> (OpaquePointer, String)? {
+    /// If `onRecoverableError` is provided, `ARCHIVE_FAILED` headers are reported and skipped instead of aborting.
+    func next(onRecoverableError: ((String) -> Void)? = nil) throws -> (OpaquePointer, String)? {
         while true {
             var e: OpaquePointer?
             let r = archive_read_next_header(a, &e)
             if r == ARCHIVE_EOF { return nil }
+            if r == ARCHIVE_FAILED, let onRecoverableError {
+                onRecoverableError(ArchiveError.from(a, "Damaged archive entry").localizedDescription)
+                archive_read_data_skip(a)
+                continue
+            }
             if r < ARCHIVE_WARN { throw ArchiveError.from(a, "Damaged archive header") }
             guard let entry = e else { return nil }
             var raw = entryPath(entry) ?? ""
@@ -300,6 +318,15 @@ struct ExtractSummary {
     var written: [URL] = []
 }
 
+enum RepairTreatAs: Int { case auto = 0, rar, zip }
+
+struct RepairResult {
+    let outputURL: URL
+    let recoveredFiles: Int
+    let errors: [String]
+    let usedNativeRAR: Bool
+}
+
 struct CreateOptions {
     var format: ArchiveFormat = .zip
     var level: CompressionLevel = .normal
@@ -311,12 +338,13 @@ enum ArchiveEngine {
 
     // MARK: list
 
-    static func list(_ url: URL, password: String? = nil) throws -> ArchiveListing {
-        if UnrarBackend.handles(url) { return try UnrarBackend.list(url, password: password) }
+    static func list(_ url: URL, password: String? = nil, progress: OperationProgress? = nil) throws -> ArchiveListing {
+        if UnrarBackend.handles(url) { return try UnrarBackend.list(url, password: password, progress: progress) }
         let reader = try ArchiveReader(url: url, password: password)
         var byPath: [String: ArchiveEntry] = [:]
         var order: [ArchiveEntry] = []
         while let (e, path) = try reader.next() {
+            try progress?.check()
             let type = archive_entry_filetype(e) & mode_t(UNZIP_AE_IFMT)
             let isDir = type == mode_t(UNZIP_AE_IFDIR) || (entryPath(e)?.hasSuffix("/") ?? false)
             let size = archive_entry_size_is_set(e) != 0 ? archive_entry_size(e) : 0
@@ -377,11 +405,12 @@ enum ArchiveEngine {
     // MARK: extract
 
     static func extract(_ url: URL, options: ExtractOptions, totalBytes: Int64, progress: OperationProgress,
+                        forceStreamableZip: Bool = false,
                         ask: @escaping (URL, ArchiveEntryInfo) -> OverwriteDecision) throws -> ExtractSummary {
-        if UnrarBackend.handles(url) {
+        if !forceStreamableZip && UnrarBackend.handles(url) {
             return try UnrarBackend.extract(url, options: options, listing: nil, progress: progress, ask: ask)
         }
-        let reader = try ArchiveReader(url: url, password: options.password)
+        let reader = try ArchiveReader(url: url, password: options.password, forceStreamableZip: forceStreamableZip)
         guard let disk = archive_write_disk_new() else { throw ArchiveError.message("Not enough memory") }
         defer { archive_write_free(disk) }
         archive_write_disk_set_options(disk, ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_UNLINK
@@ -399,97 +428,112 @@ enum ArchiveEngine {
         let strip = options.stripPrefix.isEmpty ? "" : options.stripPrefix + "/"
         var buf = [UInt8](repeating: 0, count: 1 << 16)
 
-        while let (e, path) = try reader.next() {
-            try progress.check()
-            if let sel = options.selection, !pathMatches(path, selection: sel) {
-                archive_read_data_skip(reader.a); continue
-            }
-            var rel = path
-            if !strip.isEmpty {
-                guard path.hasPrefix(strip) else { archive_read_data_skip(reader.a); continue }
-                rel = String(path.dropFirst(strip.count))
-            }
-            var target = options.destination.appendingPathComponent(rel)
-            let type = archive_entry_filetype(e) & mode_t(UNZIP_AE_IFMT)
-            let isDir = type == mode_t(UNZIP_AE_IFDIR) || (entryPath(e)?.hasSuffix("/") ?? false)
-
-            if isDir {
-                try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-                summary.folders += 1
-                archive_read_data_skip(reader.a)
-                continue
-            }
-
-            let archivedDate = archive_entry_mtime_is_set(e) != 0 ? Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(e))) : nil
-            let exists = fm.fileExists(atPath: target.path) || (try? fm.destinationOfSymbolicLink(atPath: target.path)) != nil
-            let existingDate = (try? fm.attributesOfItem(atPath: target.path)[.modificationDate]) as? Date
-
-            // Update mode (WinRAR "Extract and update" / "Freshen existing files only").
-            if options.update == .freshen && !exists { summary.skipped += 1; archive_read_data_skip(reader.a); continue }
-            if options.update != .replace && exists, let a = archivedDate, let d = existingDate, a <= d {
-                summary.skipped += 1; archive_read_data_skip(reader.a); continue
-            }
-
-            if exists {
-                var decision: OverwriteDecision
-                switch overwrite {
-                case .overwrite: decision = .replace
-                case .skip: decision = .skip
-                case .rename: decision = .rename
-                case .ask:
-                    let info = ArchiveEntryInfo(path: path, size: archive_entry_size(e), modified: archivedDate)
-                    decision = ask(target, info)
-                }
-                switch decision {
-                case .cancel: throw ArchiveError.cancelled
-                case .skip, .skipAll:
-                    if decision == .skipAll { overwrite = .skip }
-                    summary.skipped += 1; archive_read_data_skip(reader.a); continue
-                case .replaceAll: overwrite = .overwrite
-                case .rename: target = uniqueURL(for: target)
-                case .replace: break
-                }
-            }
-
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            archive_entry_set_pathname_utf8(e, target.path)
-            if let hl = archive_entry_hardlink_utf8(e) ?? archive_entry_hardlink(e) {
-                let link = String(cString: hl)
-                if let norm = normalizeArchivePath(link), strip.isEmpty || norm.hasPrefix(strip) {
-                    let relLink = strip.isEmpty ? norm : String(norm.dropFirst(strip.count))
-                    archive_entry_set_hardlink_utf8(e, options.destination.appendingPathComponent(relLink).path)
-                } else {
-                    summary.errors.append("\(path): hard link target is outside the selection"); archive_read_data_skip(reader.a); continue
-                }
-            }
-
-            if archive_write_header(disk, e) < ARCHIVE_WARN {
-                summary.errors.append("Cannot create \(target.path): \(String(cString: archive_error_string(disk)))")
-                archive_read_data_skip(reader.a)
-                continue
-            }
-            var failed: ArchiveError?
+        do {
             while true {
                 try progress.check()
-                let n = archive_read_data(reader.a, &buf, buf.count)
-                if n == 0 { break }
-                if n < 0 { failed = ArchiveError.from(reader.a, "Checksum error in \(path). The file is corrupt"); break }
-                if archive_write_data(disk, buf, n) < 0 {
-                    failed = .message("Write error in the file \(target.path)"); break
+                guard let (e, path) = try reader.next(onRecoverableError: { summary.errors.append($0) }) else { break }
+                if let sel = options.selection, !pathMatches(path, selection: sel) {
+                    archive_read_data_skip(reader.a); continue
                 }
-                progress.advance(Int64(n), file: path)
+                var rel = path
+                if !strip.isEmpty {
+                    guard path.hasPrefix(strip) else { archive_read_data_skip(reader.a); continue }
+                    rel = String(path.dropFirst(strip.count))
+                }
+                var target = options.destination.appendingPathComponent(rel)
+                let type = archive_entry_filetype(e) & mode_t(UNZIP_AE_IFMT)
+                let isDir = type == mode_t(UNZIP_AE_IFDIR) || (entryPath(e)?.hasSuffix("/") ?? false)
+
+                if isDir {
+                    try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+                    summary.folders += 1
+                    archive_read_data_skip(reader.a)
+                    continue
+                }
+
+                let archivedDate = archive_entry_mtime_is_set(e) != 0 ? Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(e))) : nil
+                let exists = fm.fileExists(atPath: target.path) || (try? fm.destinationOfSymbolicLink(atPath: target.path)) != nil
+                let existingDate = (try? fm.attributesOfItem(atPath: target.path)[.modificationDate]) as? Date
+
+                // Update mode (WinRAR "Extract and update" / "Freshen existing files only").
+                if options.update == .freshen && !exists { summary.skipped += 1; archive_read_data_skip(reader.a); continue }
+                if options.update != .replace && exists, let a = archivedDate, let d = existingDate, a <= d {
+                    summary.skipped += 1; archive_read_data_skip(reader.a); continue
+                }
+
+                if exists {
+                    var decision: OverwriteDecision
+                    switch overwrite {
+                    case .overwrite: decision = .replace
+                    case .skip: decision = .skip
+                    case .rename: decision = .rename
+                    case .ask:
+                        let info = ArchiveEntryInfo(path: path, size: archive_entry_size(e), modified: archivedDate)
+                        decision = ask(target, info)
+                    }
+                    switch decision {
+                    case .cancel: throw ArchiveError.cancelled
+                    case .skip, .skipAll:
+                        if decision == .skipAll { overwrite = .skip }
+                        summary.skipped += 1; archive_read_data_skip(reader.a); continue
+                    case .replaceAll: overwrite = .overwrite
+                    case .rename: target = uniqueURL(for: target)
+                    case .replace: break
+                    }
+                }
+
+                try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                archive_entry_set_pathname_utf8(e, target.path)
+                if let hl = archive_entry_hardlink_utf8(e) ?? archive_entry_hardlink(e) {
+                    let link = String(cString: hl)
+                    if let norm = normalizeArchivePath(link), strip.isEmpty || norm.hasPrefix(strip) {
+                        let relLink = strip.isEmpty ? norm : String(norm.dropFirst(strip.count))
+                        archive_entry_set_hardlink_utf8(e, options.destination.appendingPathComponent(relLink).path)
+                    } else {
+                        summary.errors.append("\(path): hard link target is outside the selection"); archive_read_data_skip(reader.a); continue
+                    }
+                }
+
+                if archive_write_header(disk, e) < ARCHIVE_WARN {
+                    summary.errors.append("Cannot create \(target.path): \(String(cString: archive_error_string(disk)))")
+                    archive_read_data_skip(reader.a)
+                    continue
+                }
+                var failed: ArchiveError?
+                while true {
+                    try progress.check()
+                    let n = archive_read_data(reader.a, &buf, buf.count)
+                    if n == 0 { break }
+                    if n < 0 { failed = ArchiveError.from(reader.a, "Checksum error in \(path). The file is corrupt"); break }
+                    if archive_write_data(disk, buf, n) < 0 {
+                        failed = .message("Write error in the file \(target.path)"); break
+                    }
+                    progress.advance(Int64(n), file: path)
+                }
+                archive_write_finish_entry(disk)
+                if let f = failed {
+                    if case .needsPassword = f { try? fm.removeItem(at: target); throw f }
+                    if case .wrongPassword = f, summary.files == 0, !options.keepBroken { try? fm.removeItem(at: target); throw f }
+                    if !options.keepBroken { try? fm.removeItem(at: target) }
+                    summary.errors.append("\(path): \(f.localizedDescription)")
+                } else {
+                    summary.files += 1
+                    summary.written.append(target)
+                }
+                progress.advance(0, file: path, force: true)
             }
-            archive_write_finish_entry(disk)
-            if let f = failed {
-                if case .needsPassword = f { try? fm.removeItem(at: target); throw f }
-                if case .wrongPassword = f, summary.files == 0, !options.keepBroken { try? fm.removeItem(at: target); throw f }
-                if !options.keepBroken { try? fm.removeItem(at: target) }
-                summary.errors.append("\(path): \(f.localizedDescription)")
-            } else {
-                summary.files += 1
-                summary.written.append(target)
+        } catch let err as ArchiveError {
+            switch err {
+            case .cancelled, .needsPassword: throw err
+            case .wrongPassword where summary.files == 0 && summary.errors.isEmpty: throw err
+            default:
+                if summary.files > 0 || !summary.errors.isEmpty {
+                    let msg = err.localizedDescription
+                    if summary.errors.last?.contains(msg) != true { summary.errors.append(msg) }
+                } else {
+                    throw err
+                }
             }
-            progress.advance(0, file: path, force: true)
         }
         if !summary.errors.isEmpty && UnrarBackend.isRAR(url) {
             summary.errors.append("This RAR archive needs the UnRAR helper (UnZip.app/Contents/Helpers/unrar). Rebuild with ./build.sh.")
@@ -511,6 +555,7 @@ enum ArchiveEngine {
             if archive_entry_filetype(e) & mode_t(UNZIP_AE_IFMT) == mode_t(UNZIP_AE_IFDIR) { continue }
             var ok = true
             while true {
+                try progress.check()
                 let n = archive_read_data(reader.a, &buf, buf.count)
                 if n == 0 { break }
                 if n < 0 {
@@ -592,6 +637,10 @@ enum ArchiveEngine {
             archive_write_set_format_7zip(w)
             if opt.level == .store { options.append("7zip:compression=store") }
             else { options.append("7zip:compression=lzma2"); options.append("7zip:compression-level=\(opt.level.rawValue)") }
+        case .iso:
+            archive_write_set_format_iso9660(w)
+            options.append("iso9660:rockridge")
+            options.append("iso9660:joliet")
         case .tar:
             archive_write_set_format_pax_restricted(w); archive_write_add_filter_none(w)
         case .tarGz:
@@ -691,7 +740,7 @@ enum ArchiveEngine {
             try create(destination, sources: items + add, options: options, progress: progress)
             return
         }
-        let listing = try list(source, password: sourcePassword)
+        let listing = try list(source, password: sourcePassword, progress: progress)
         let existingDates = Dictionary(uniqueKeysWithValues: listing.entries.filter { !$0.implicit }.map { ($0.path, $0.modified) })
 
         // Decide which new items win over existing entries.
@@ -735,6 +784,7 @@ enum ArchiveEngine {
                     throw ArchiveError.message("Cannot copy \(path): \(String(cString: archive_error_string(w)))")
                 }
                 while true {
+                    try progress.check()
                     let n = archive_read_data(reader.a, &buf, buf.count)
                     if n == 0 { break }
                     if n < 0 { throw ArchiveError.from(reader.a, "Checksum error in \(path). The file is corrupt") }
@@ -757,6 +807,111 @@ enum ArchiveEngine {
             try? FileManager.default.removeItem(at: tmp)
             throw error
         }
+    }
+
+    /// Repair a damaged archive into `destinationFolder`.
+    /// Uses RARLAB's `rar r` when installed for RAR archives, or salvages all recoverable entries
+    /// (including streamable ZIP recovery when the central directory is damaged) and rebuilds a clean archive.
+    static func repair(source: URL, destinationFolder: URL, treatAs: RepairTreatAs = .auto,
+                       password: String?, keepBroken: Bool = false, progress: OperationProgress) throws -> RepairResult {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
+
+        let isRAR = treatAs == .rar || (treatAs == .auto && UnrarBackend.handles(source))
+        if isRAR, let rarExe = findNativeRAR() {
+            let outURL = uniqueURL(for: destinationFolder.appendingPathComponent("fixed.\(source.lastPathComponent)"))
+            let (status, output) = try runNativeRARRepair(rarExe: rarExe, source: source, destinationFolder: destinationFolder,
+                                                          outputURL: outURL, password: password, progress: progress)
+            if fm.fileExists(atPath: outURL.path) {
+                let count = (try? UnrarBackend.list(outURL, password: password, progress: progress).files.count) ?? 0
+                let errs = status == 0 ? [] : [output.trimmingCharacters(in: .whitespacesAndNewlines)].filter { !$0.isEmpty }
+                return RepairResult(outputURL: outURL, recoveredFiles: count, errors: errs, usedNativeRAR: true)
+            }
+        }
+
+        let staging = fm.temporaryDirectory.appendingPathComponent("unzip-repair-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+
+        var summary: ExtractSummary
+        if isRAR {
+            summary = try UnrarBackend.extract(source,
+                                               options: ExtractOptions(destination: staging, overwrite: .overwrite, keepBroken: keepBroken, password: password),
+                                               listing: nil, progress: progress) { _, _ in .replace }
+        } else {
+            do {
+                summary = try extract(source,
+                                      options: ExtractOptions(destination: staging, overwrite: .overwrite, keepBroken: keepBroken, password: password),
+                                      totalBytes: 0, progress: progress, forceStreamableZip: false) { _, _ in .replace }
+            } catch let err as ArchiveError {
+                if case .cancelled = err { throw err }
+                if case .needsPassword = err { throw err }
+                if case .wrongPassword = err { throw err }
+                // Fallback to streamable ZIP reader when central directory is corrupt/truncated.
+                if treatAs == .zip || source.pathExtension.lowercased() == "zip" {
+                    summary = try extract(source,
+                                          options: ExtractOptions(destination: staging, overwrite: .overwrite, keepBroken: keepBroken, password: password),
+                                          totalBytes: 0, progress: progress, forceStreamableZip: true) { _, _ in .replace }
+                } else {
+                    throw err
+                }
+            }
+        }
+
+        let top = (try? fm.contentsOfDirectory(at: realURL(staging), includingPropertiesForKeys: nil)) ?? []
+        let items = collect(top, prefix: "", excludeMacJunk: false)
+        guard !items.isEmpty else {
+            let detail = summary.errors.first ?? "No recoverable files were found in \(source.lastPathComponent)."
+            throw ArchiveError.message(detail)
+        }
+
+        let targetFmt = isRAR ? .zip : (ArchiveFormat.detect(source) ?? .zip)
+        let baseName = targetFmt.archiveName(for: source.lastPathComponent)
+        let prefix = isRAR ? "rebuilt." : "fixed."
+        let outURL = uniqueURL(for: destinationFolder.appendingPathComponent(prefix + baseName))
+        let opts = CreateOptions(format: targetFmt, level: .normal, password: targetFmt.supportsPassword ? password : nil, excludeMacJunk: false)
+        try create(outURL, sources: items, options: opts, progress: progress)
+        return RepairResult(outputURL: outURL, recoveredFiles: summary.files, errors: summary.errors, usedNativeRAR: false)
+    }
+
+    private static func findNativeRAR() -> URL? {
+        let candidates = [
+            ProcessInfo.processInfo.environment["UNZIP_RAR"],
+            "/opt/homebrew/bin/rar",
+            "/usr/local/bin/rar",
+        ].compactMap { $0 }.map { URL(fileURLWithPath: $0) }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    private static func runNativeRARRepair(rarExe: URL, source: URL, destinationFolder: URL, outputURL: URL,
+                                           password: String?, progress: OperationProgress) throws -> (Int32, String) {
+        let p = Process()
+        p.executableURL = rarExe
+        let pw = (password?.isEmpty == false) ? "-p\(password!)" : "-p-"
+        p.arguments = ["r", "-y", pw, "--", source.path, destinationFolder.path + "/"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        while p.isRunning {
+            if progress.cancelled {
+                p.terminate()
+                for _ in 0..<6 where p.isRunning { Thread.sleep(forTimeInterval: 0.05) }
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                p.waitUntilExit()
+                throw ArchiveError.cancelled
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        p.waitUntilExit()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        // `rar r` writes fixed.<name>; if it wrote a different fixed.* name, rename if needed.
+        let defaultFixed = destinationFolder.appendingPathComponent("fixed.\(source.lastPathComponent)")
+        if defaultFixed != outputURL && FileManager.default.fileExists(atPath: defaultFixed.path) {
+            try? FileManager.default.moveItem(at: defaultFixed, to: outputURL)
+        }
+        return (p.terminationStatus, text)
     }
 
     private static func replace(_ dest: URL, with tmp: URL) throws {

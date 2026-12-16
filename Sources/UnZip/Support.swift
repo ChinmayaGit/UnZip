@@ -69,10 +69,49 @@ enum Icons {
     }
 }
 
+// MARK: - View modes
+
+enum FileViewMode: String, CaseIterable {
+    case detailed = "detailed"
+    case list = "list"
+    case smallIcons = "smallIcons"
+    case grid = "grid"
+    case largeIcons = "largeIcons"
+    case gallery = "gallery"
+
+    var title: String {
+        switch self {
+        case .detailed: return "Detailed"
+        case .list: return "List"
+        case .smallIcons: return "Small Icons"
+        case .grid: return "Grid"
+        case .largeIcons: return "Large Icons"
+        case .gallery: return "Gallery"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .detailed: return "tablecells"
+        case .list: return "list.bullet"
+        case .smallIcons: return "square.grid.4x3.fill"
+        case .grid: return "square.grid.2x2"
+        case .largeIcons: return "rectangle.grid.1x2"
+        case .gallery: return "squares.below.rectangle"
+        }
+    }
+
+    var isCollectionView: Bool { self == .smallIcons || self == .grid || self == .largeIcons }
+}
+
 // MARK: - Settings
 
 enum Settings {
     static let d = UserDefaults.standard
+    static var viewMode: FileViewMode {
+        get { FileViewMode(rawValue: d.string(forKey: "viewMode") ?? "") ?? .detailed }
+        set { d.set(newValue.rawValue, forKey: "viewMode") }
+    }
     static var showHidden: Bool { get { d.bool(forKey: "showHidden") } set { d.set(newValue, forKey: "showHidden") } }
     static var excludeMacJunk: Bool {
         get { d.object(forKey: "excludeMacJunk") as? Bool ?? true } set { d.set(newValue, forKey: "excludeMacJunk") }

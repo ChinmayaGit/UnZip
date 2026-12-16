@@ -32,24 +32,50 @@
 			<key>CFBundleTypeExtensions</key>
 			<array>
 				<string>rar</string>
+				<string>r00</string>
+				<string>r01</string>
+				<string>rev</string>
 				<string>7z</string>
 				<string>zip</string>
+				<string>zipx</string>
 				<string>tar</string>
 				<string>tgz</string>
 				<string>gz</string>
 				<string>bz2</string>
+				<string>tbz</string>
+				<string>tbz2</string>
 				<string>xz</string>
 				<string>txz</string>
+				<string>zst</string>
+				<string>tzst</string>
+				<string>lz4</string>
+				<string>lzma</string>
+				<string>tlz</string>
+				<string>z</string>
+				<string>taz</string>
 				<string>cab</string>
 				<string>iso</string>
+				<string>udf</string>
+				<string>img</string>
 				<string>lzh</string>
 				<string>lha</string>
 				<string>arj</string>
 				<string>cpio</string>
 				<string>xar</string>
+				<string>pkg</string>
 				<string>jar</string>
+				<string>war</string>
+				<string>ear</string>
+				<string>apk</string>
+				<string>ipa</string>
+				<string>epub</string>
 				<string>cbz</string>
 				<string>cbr</string>
+				<string>rpm</string>
+				<string>deb</string>
+				<string>uue</string>
+				<string>uu</string>
+				<string>xxe</string>
 				<string>001</string>
 			</array>
 			<key>CFBundleTypeName</key>
@@ -71,7 +97,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.1</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSApplicationCategoryType</key>

@@ -78,6 +78,41 @@ enum SelfTest {
         // Zip-slip protection
         check(normalizeArchivePath("../../etc/passwd") == nil && normalizeArchivePath("/abs/./x") == "abs/x", "path traversal rejected")
 
+        // Partial extraction when one file in a ZIP is corrupt
+        do {
+            let arc = root.appendingPathComponent("partial-corrupt.zip")
+            try ArchiveEngine.create(arc, sources: ArchiveEngine.collect([src.appendingPathComponent("a.txt"), src.appendingPathComponent("sub/big.txt")], prefix: "", excludeMacJunk: true),
+                                     options: CreateOptions(format: .zip, level: .store), progress: OperationProgress())
+            var data = try Data(contentsOf: arc)
+            if let range = data.range(of: Data("hello world".utf8)) {
+                data[range.lowerBound] ^= 0xFF
+                try data.write(to: arc)
+            }
+            let out = root.appendingPathComponent("partial-out")
+            let s = try ArchiveEngine.extract(arc, options: ExtractOptions(destination: out), totalBytes: 0, progress: OperationProgress()) { _, _ in .replace }
+            check(s.files == 1 && s.errors.count == 1 && fm.fileExists(atPath: out.appendingPathComponent("big.txt").path),
+                  "partial ZIP extraction continues past corrupt entry (files=\(s.files), errors=\(s.errors.count))")
+
+            let repDir = root.appendingPathComponent("repair-out")
+            let rep = try ArchiveEngine.repair(source: arc, destinationFolder: repDir, treatAs: .zip, password: nil, progress: OperationProgress())
+            let repList = try ArchiveEngine.list(rep.outputURL)
+            check(rep.recoveredFiles == 1 && rep.errors.count == 1 && repList.files.count == 1 && repList.byPath["big.txt"] != nil,
+                  "repair ZIP salvages intact files into \(rep.outputURL.lastPathComponent)")
+        } catch { check(false, "partial corrupt zip: \(error.localizedDescription)") }
+
+        // Cancellation
+        do {
+            let arc = root.appendingPathComponent("cancel.zip")
+            try ArchiveEngine.create(arc, sources: ArchiveEngine.collect([src], prefix: "", excludeMacJunk: true),
+                                     options: CreateOptions(format: .zip), progress: OperationProgress())
+            let prog = OperationProgress()
+            prog.cancel()
+            do {
+                _ = try ArchiveEngine.extract(arc, options: ExtractOptions(destination: root.appendingPathComponent("cancel-out")), totalBytes: 0, progress: prog) { _, _ in .replace }
+                check(false, "cancelled extract should throw")
+            } catch ArchiveError.cancelled { check(true, "cancelled extract throws ArchiveError.cancelled") }
+        } catch { check(false, "cancel test: \(error.localizedDescription)") }
+
         // External archives (e.g. RAR)
         for p in extra {
             let u = URL(fileURLWithPath: p)
